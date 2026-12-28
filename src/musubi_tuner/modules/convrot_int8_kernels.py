@@ -266,7 +266,7 @@ if HAS_TRITON:
             triton.Config({"block_m": 64, "block_n": 128, "block_k": 32, "group_size_m": 8}, num_stages=4, num_warps=4),
             triton.Config({"block_m": 128, "block_n": 32, "block_k": 32, "group_size_m": 8}, num_stages=4, num_warps=4),
         ],
-        key=["m", "n", "k"],
+        key=["m_bucket", "n", "k"],
     )
     @triton.jit
     def _int8_matmul_dequant_kernel(
@@ -281,6 +281,7 @@ if HAS_TRITON:
         m,
         n,
         k,
+        m_bucket,
         # Strides
         stride_am,
         stride_ak,
@@ -362,7 +363,7 @@ if HAS_TRITON:
             triton.Config({"block_m": 64, "block_n": 128, "block_k": 32, "group_size_m": 8}, num_stages=4, num_warps=4),
             triton.Config({"block_m": 128, "block_n": 32, "block_k": 32, "group_size_m": 8}, num_stages=4, num_warps=4),
         ],
-        key=["m", "n", "k"],
+        key=["m_bucket", "n", "k"],
     )
     @triton.jit
     def _int8_matmul_dequant_per_row_kernel(
@@ -377,6 +378,7 @@ if HAS_TRITON:
         m,
         n,
         k,
+        m_bucket,
         # Strides
         stride_am,
         stride_ak,
@@ -474,12 +476,14 @@ if HAS_TRITON:
 
         m, k = x_2d.shape
         n = weight.shape[0]
+        m_bucket = max(64, triton.next_power_of_2(m))
 
         # Quantize input per-row using fused or normal quantization kernel
         if convrot:
             h = _build_hadamard(convrot_groupsize, device=x.device, dtype=x.dtype)
             x_rotated = _rotate_activation(x_2d, h, convrot_groupsize)
             x_int8, x_scale = triton_quantize_rowwise(x_rotated)
+            del x_rotated
         else:
             x_int8, x_scale = triton_quantize_rowwise(x_2d)
 
@@ -511,6 +515,7 @@ if HAS_TRITON:
                 m=m,
                 n=n,
                 k=k,
+                m_bucket=m_bucket,
                 stride_am=x_int8.stride(0),
                 stride_ak=x_int8.stride(1),
                 stride_bk=weight.stride(1),
@@ -530,6 +535,7 @@ if HAS_TRITON:
                 m=m,
                 n=n,
                 k=k,
+                m_bucket=m_bucket,
                 stride_am=x_int8.stride(0),
                 stride_ak=x_int8.stride(1),
                 stride_bk=weight.stride(1),
