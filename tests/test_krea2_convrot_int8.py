@@ -141,6 +141,51 @@ def test_forward_triton_matches_dequant_reference():
 
 @requires_cuda
 @requires_triton
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("n_cols", [N, 300])  # 300 exercises the masked tail of the power-of-two block
+def test_quantize_rowwise_colscale_matches_fp32_reference(dtype, n_cols):
+    torch.manual_seed(0)
+    x = torch.randn(5, n_cols, device="cuda", dtype=dtype)
+    x[2] = 0  # all-zero row: checks the scale floor and zero codes
+    col_scale = torch.rand(n_cols, device="cuda", dtype=torch.float32) * 2.0
+
+    y, s = kernels.triton_quantize_rowwise_colscale(x, col_scale.reshape(1, -1))
+
+    xs = x.float() * col_scale
+    s_ref = (xs.abs().amax(dim=-1, keepdim=True) / 127.0).clamp(min=1e-30)
+    y_ref = torch.round(xs / s_ref).clamp(-128, 127).to(torch.int8)
+
+    assert y.dtype == torch.int8 and s.dtype == torch.float32
+    assert y.shape == (5, n_cols) and s.shape == (5, 1)
+    torch.testing.assert_close(s, s_ref, rtol=1e-5, atol=0)
+    assert torch.equal(y, y_ref)
+
+
+@requires_cuda
+@requires_triton
+def test_quantize_rowwise_colscale_accepts_noncontiguous_input():
+    torch.manual_seed(0)
+    x = torch.randn(K, 8, device="cuda", dtype=torch.bfloat16).t()  # [8, K], non-contiguous
+    col_scale = torch.rand(K, device="cuda", dtype=torch.float32) + 0.5
+
+    y, s = kernels.triton_quantize_rowwise_colscale(x, col_scale)
+
+    xs = x.float() * col_scale
+    s_ref = (xs.abs().amax(dim=-1, keepdim=True) / 127.0).clamp(min=1e-30)
+    y_ref = torch.round(xs / s_ref).clamp(-128, 127).to(torch.int8)
+    assert y.is_contiguous() and s.is_contiguous()
+    torch.testing.assert_close(s, s_ref, rtol=1e-5, atol=0)
+    assert torch.equal(y, y_ref)
+
+
+@requires_triton
+def test_quantize_rowwise_colscale_rejects_wrong_scale_length():
+    with pytest.raises(ValueError, match="col_scale"):
+        kernels.triton_quantize_rowwise_colscale(torch.zeros(2, 8), torch.ones(7))
+
+
+@requires_cuda
+@requires_triton
 @pytest.mark.parametrize("bwd_mode,tol", [("bf16", 2e-2), ("int8", 5e-2)])
 def test_grad_x_matches_dequant_reference(bwd_mode, tol):
     wq, ws, w_deq, _ = _make_quantized_linear("cuda", torch.bfloat16)

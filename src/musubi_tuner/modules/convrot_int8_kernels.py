@@ -257,6 +257,72 @@ if HAS_TRITON:
         )
         return y, s
 
+    @triton.jit
+    def _quantize_rowwise_colscale_kernel(
+        x_ptr,      # [m, n] values to quantize, any float dtype (e.g. the bf16 output gradient), contiguous
+        cs_ptr,     # fp32 [n] per-column scale, multiplied into x in fp32 before quantizing (the weight scale)
+        out_y_ptr,  # int8 [m, n] quantized output
+        out_s_ptr,  # fp32 [m] (or [m, 1]) per-row dequantization scale: max(|x * cs|) / 127 of each row
+        n_cols,     # n, the row length; the mask disables the padding lanes when BLOCK is larger than n
+        BLOCK: tl.constexpr,  # power of two >= n_cols; one program holds a whole row, as the row maximum is needed first
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        cols = tl.arange(0, BLOCK)
+        offsets = (row * n_cols) + cols
+
+        # Padding lanes (cols >= n_cols) load as 0 with the mask, so they don't affect the row maximum below
+        mask = cols < n_cols
+        x = tl.load(x_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+
+        # Fold the per-column weight scale into the gradient in fp32 registers
+        xs = x * tl.load(cs_ptr + cols, mask=mask, other=0.0)
+
+        # The row's largest magnitude, scalar
+        absmax = tl.max(tl.abs(xs), axis=0)
+
+        # The stored dequantization scale (resolution): Real value of one int8 step for this row.
+        # Floor to avoid 0 / 0 = NaN for all-zero rows.
+        step = tl.maximum(absmax / 127.0, 1e-30)
+
+        # Scale the row, mapping 'absmax' to +/-127, then round to nearest int (exact halves round to even).
+        # Max rounding error: step/2
+        q = libdevice.rint(xs / step)
+
+        # Saturate to the int8 range. Normally a no-op: values are within +/-127, so -128 is never produced.
+        q = tl.clamp(q, -128.0, 127.0)
+
+        tl.store(out_y_ptr + offsets, q.to(tl.int8), mask=mask)
+        tl.store(out_s_ptr + row, step)
+
+    def triton_quantize_rowwise_colscale(x_2d: torch.Tensor, col_scale: torch.Tensor):
+        """Row-wise INT8 quantization of x_2d * col_scale, fused into one kernel.
+
+        The product is formed in fp32 registers and never written to memory, unlike
+        `x_2d * col_scale` followed by a separate quantizer, which allocates an extra
+        full-size activation-dtype tensor. One program handles a whole row, because the
+        quantization scale needs the row's absolute maximum before any element can be
+        quantized.
+
+        Input:  [Batch, Dim] (float16/bfloat16/float32), col_scale: [Dim] or [Dim, 1]
+        Output: [Batch, Dim] (int8), [Batch, 1] (float32)
+        """
+        m, n = x_2d.shape
+
+        col_scale = col_scale.reshape(-1)
+        if col_scale.numel() != n:
+            raise ValueError(f"col_scale must have {n} elements, got {col_scale.numel()}")
+
+        col_scale = col_scale.to(torch.float32).contiguous()
+        x_2d = x_2d.contiguous()
+
+        y = torch.empty((m, n), device=x_2d.device, dtype=torch.int8)
+        s = torch.empty((m, 1), device=x_2d.device, dtype=torch.float32)
+
+        block = max(triton.next_power_of_2(n), 128)
+        warps = 8 if block >= 8192 else 4
+        _quantize_rowwise_colscale_kernel[(m,)](x_2d, col_scale, y, s, n, BLOCK=block, num_warps=warps)
+        return y, s
+
     @triton.autotune(
         configs=[
             triton.Config({"block_m": 128, "block_n": 256, "block_k": 64, "group_size_m": 8}, num_stages=3, num_warps=8),
@@ -446,52 +512,29 @@ if HAS_TRITON:
         c_mask = (offs_am[:, None] < m) & (offs_bn[None, :] < n)
         tl.store(c_ptrs, c, mask=c_mask)
 
-    def int8_linear(
-        x: torch.Tensor,
+    def _int8_matmul_dequant(
+        x_int8: torch.Tensor,
+        x_scale: torch.Tensor,
         weight: torch.Tensor,
         weight_scale: torch.Tensor,
         bias: torch.Tensor | None = None,
         out_dtype: torch.dtype = torch.bfloat16,
-        convrot: bool = False,
-        convrot_groupsize: int = 256,
     ) -> torch.Tensor:
-        """INT8 linear layer using fused Triton kernel.
+        """INT8 GEMM with fused dequantization epilogue, for already quantized inputs.
 
-        Quantizes x dynamically per-row, uses tensorwise or per-channel weight scale.
-
-        Args:
-            x: Input tensor [..., K].
-            weight: INT8 weight tensor [N, K].
-            weight_scale: Weight scale.
-            bias: Optional bias [N].
-            out_dtype: Output dtype.
-            convrot: If True, apply online activation rotation.
-            convrot_groupsize: Group size for Hadamard rotation.
-
-        Returns:
-            Result tensor [..., N].
+        x_int8: [m, k] int8, x_scale: [m, 1] fp32 row scales.
+        weight: [n, k] int8, weight_scale: scalar or per-channel [n] / [n, 1].
+        Returns [m, n] in out_dtype.
         """
-        orig_shape = x.shape
-        x_2d = x.reshape(-1, x.shape[-1])
-
-        m, k = x_2d.shape
+        m, k = x_int8.shape
         n = weight.shape[0]
         m_bucket = max(64, triton.next_power_of_2(m))
 
-        # Quantize input per-row using fused or normal quantization kernel
-        if convrot:
-            h = _build_hadamard(convrot_groupsize, device=x.device, dtype=x.dtype)
-            x_rotated = _rotate_activation(x_2d, h, convrot_groupsize)
-            x_int8, x_scale = triton_quantize_rowwise(x_rotated)
-            del x_rotated
-        else:
-            x_int8, x_scale = triton_quantize_rowwise(x_2d)
-
-        output = torch.empty((m, n), device=x.device, dtype=out_dtype)
+        output = torch.empty((m, n), device=x_int8.device, dtype=out_dtype)
 
         is_per_channel = False
         if not isinstance(weight_scale, torch.Tensor):
-            weight_scale = torch.tensor([weight_scale], device=x.device, dtype=torch.float32)
+            weight_scale = torch.tensor([weight_scale], device=x_int8.device, dtype=torch.float32)
         elif weight_scale.numel() == 1:
             weight_scale = weight_scale.reshape(1)
         else:
@@ -499,7 +542,7 @@ if HAS_TRITON:
             weight_scale = weight_scale.reshape(n).contiguous()
 
         has_bias = bias is not None
-        bias_ptr = bias if has_bias else x
+        bias_ptr = bias if has_bias else x_int8
 
         def grid(meta):
             return (triton.cdiv(m, meta["block_m"]) * triton.cdiv(n, meta["block_n"]),)
@@ -545,8 +588,51 @@ if HAS_TRITON:
                 has_bias=has_bias,
             )
 
+        return output
+
+    def int8_linear(
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        weight_scale: torch.Tensor,
+        bias: torch.Tensor | None = None,
+        out_dtype: torch.dtype = torch.bfloat16,
+        convrot: bool = False,
+        convrot_groupsize: int = 256,
+    ) -> torch.Tensor:
+        """INT8 linear layer using fused Triton kernel.
+
+        Quantizes x dynamically per-row, uses tensorwise or per-channel weight scale.
+
+        Args:
+            x: Input tensor [..., K].
+            weight: INT8 weight tensor [N, K].
+            weight_scale: Weight scale.
+            bias: Optional bias [N].
+            out_dtype: Output dtype.
+            convrot: If True, apply online activation rotation.
+            convrot_groupsize: Group size for Hadamard rotation.
+
+        Returns:
+            Result tensor [..., N].
+        """
+        orig_shape = x.shape
+        x_2d = x.reshape(-1, x.shape[-1])
+
+        # Quantize input per-row using fused or normal quantization kernel
+        if convrot:
+            h = _build_hadamard(convrot_groupsize, device=x.device, dtype=x.dtype)
+            x_rotated = _rotate_activation(x_2d, h, convrot_groupsize)
+            x_int8, x_scale = triton_quantize_rowwise(x_rotated)
+            del x_rotated
+        else:
+            x_int8, x_scale = triton_quantize_rowwise(x_2d)
+
+        n = weight.shape[0]
+        output = _int8_matmul_dequant(x_int8, x_scale, weight, weight_scale, bias, out_dtype)
         return output.reshape(*orig_shape[:-1], n)
 
 else:
     triton_quantize_rowwise = None
+    triton_quantize_rowwise_colscale = None
+    _int8_matmul_dequant = None
     int8_linear = None

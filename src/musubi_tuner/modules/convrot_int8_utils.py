@@ -37,9 +37,11 @@ from musubi_tuner.modules.comfy_quant_utils import (
 from musubi_tuner.modules.convrot_int8_kernels import (
     HAS_TRITON,
     _build_hadamard,
+    _int8_matmul_dequant,
     _rotate_activation,
     int8_linear,
     quantize_int8_convrot_weight,
+    triton_quantize_rowwise_colscale,
 )
 from musubi_tuner.utils.safetensors_utils import MemoryEfficientSafeOpen, TensorWeightAdapter, WeightTransformHooks
 from musubi_tuner.utils.device_utils import clean_memory_on_device
@@ -357,12 +359,13 @@ class ConvRotInt8LinearFn(torch.autograd.Function):
             if ctx.bwd_mode == "int8":
                 if not g2d.is_cuda:
                     raise RuntimeError("ConvRot INT8 backward mode 'int8' requires CUDA tensors")
-                # fold per-channel weight scale into g, then reuse the fused Triton GEMM
-                # (row-wise quant of g + int8 GEMM + dequant epilogue in one pipeline).
+                # Fold the per-channel weight scale into g while quantizing row-wise in
+                # one fp32 kernel (avoids a scaled bf16 copy of g and bf16 rounding of
+                # the scale product), then run the INT8 GEMM with dequant epilogue.
                 # transient int8 transpose of wq: [K, N], ~1 byte/param, freed after mm
-                g_scaled = g2d * w_scale.reshape(1, -1).to(g2d.dtype)
+                g_int8, g_scale = triton_quantize_rowwise_colscale(g2d, w_scale)
                 one = torch.ones(1, device=g2d.device, dtype=torch.float32)
-                gx_rot = int8_linear(g_scaled, wq.t().contiguous(), one, None, grad_out.dtype, False, gs)
+                gx_rot = _int8_matmul_dequant(g_int8, g_scale, wq.t().contiguous(), one, None, grad_out.dtype)
             else:
                 # transient bf16 dequant of the rotated weight (stays in rotated basis)
                 w_rot = wq.to(grad_out.dtype) * w_scale.reshape(-1, 1).to(grad_out.dtype)
