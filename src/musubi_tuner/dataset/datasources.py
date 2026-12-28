@@ -99,6 +99,10 @@ class ImageDatasource(ContentDatasource):
         """
         return {}
 
+    def get_source_image_paths(self) -> list[str]:
+        """Returns the primary source image path for each indexed record."""
+        raise NotImplementedError
+
 
 def _create_image_fetcher(datasource: ImageDatasource, index: int):
     def fetch():
@@ -118,6 +122,7 @@ class ImageDirectoryDatasource(ImageDatasource):
         control_directory: Optional[str] = None,
         control_count_per_image: Optional[int] = None,
         multiple_target: bool = False,
+        excluded_image_suffixes: tuple[str, ...] = (),
     ):
         super().__init__()
         self.image_directory = image_directory
@@ -125,11 +130,16 @@ class ImageDirectoryDatasource(ImageDatasource):
         self.control_directory = control_directory
         self.control_count_per_image = control_count_per_image
         self.multiple_target = multiple_target
+        self.excluded_image_suffixes = tuple(excluded_image_suffixes)
         self.current_idx = 0
 
         # glob images
         logger.info(f"glob images in {self.image_directory}")
-        self.image_paths = glob_images(self.image_directory, caption_extension=self.caption_extension)
+        self.image_paths = glob_images(
+            self.image_directory,
+            caption_extension=self.caption_extension,
+            excluded_suffixes=self.excluded_image_suffixes,
+        )
         logger.info(f"found {len(self.image_paths)} images")
 
         # check if multiple-target images exist
@@ -139,7 +149,8 @@ class ImageDirectoryDatasource(ImageDatasource):
             # sort by length, longer first
             sorted_image_paths = sorted(self.image_paths, key=lambda p: len(os.path.basename(p)), reverse=True)
 
-            all_image_paths = set(glob_images(self.image_directory))  # image1.jpg, image1_1.jpg, image1_2.jpg, ...
+            # image1.jpg, image1_1.jpg, image1_2.jpg, ...
+            all_image_paths = set(glob_images(self.image_directory, excluded_suffixes=self.excluded_image_suffixes))
             multiple_target_candidates = all_image_paths - set(sorted_image_paths)  # those not in the images with captions
 
             if len(multiple_target_candidates) > 0:
@@ -261,6 +272,9 @@ class ImageDirectoryDatasource(ImageDatasource):
 
     def is_indexable(self):
         return True
+
+    def get_source_image_paths(self) -> list[str]:
+        return list(self.image_paths)
 
     def __len__(self):
         return len(self.image_paths)
@@ -388,6 +402,9 @@ class ImageJsonlDatasource(ImageDatasource):
 
     def is_indexable(self):
         return True
+
+    def get_source_image_paths(self) -> list[str]:
+        return [data.get("image_path", data.get("image_path_0")) for data in self.data]
 
     def __len__(self):
         return len(self.data)
