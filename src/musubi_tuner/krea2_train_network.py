@@ -33,8 +33,14 @@ from musubi_tuner.hv_train_network import (
 )
 from musubi_tuner.krea2 import krea2_utils
 from musubi_tuner.krea2 import krea2_sampling
+from musubi_tuner.krea2.krea2_mask import (
+    MASK_SUFFIX_ENV,
+    is_masked_loss_enabled,
+    is_masked_loss_normalized,
+)
 from musubi_tuner.networks import lora_krea2
 from musubi_tuner.qwen_image import qwen_image_utils
+from musubi_tuner.training.timesteps import compute_loss_weighting_for_sd3
 from musubi_tuner.utils import model_utils
 
 import logging
@@ -72,6 +78,16 @@ class Krea2NetworkTrainer(NetworkTrainer):
         self._i2v_training = False
         self._control_training = False
         self.default_guidance_scale = 1.0  # K2 t2i, not used at train time
+        self.masked_loss_enabled = is_masked_loss_enabled()
+        self.masked_loss_normalize = is_masked_loss_normalized()
+        if self.masked_loss_normalize and not self.masked_loss_enabled:
+            raise ValueError("MUSUBI_KREA2_MASKED_LOSS_NORMALIZE requires MUSUBI_KREA2_MASKED_LOSS=1")
+        if self.masked_loss_enabled:
+            logger.info(
+                "Krea 2 masked loss enabled"
+                + (" with per-image area normalization" if self.masked_loss_normalize else "")
+                + "; masks are read from cached loss_mask entries"
+            )
         # self.blocks_to_swap is set by the base trainer (handle_model_specific_args runs first).
         # K2 fp8 supports only the scaled (dynamic) path; plain --fp8_base alone would cast the
         # whole DiT (incl. norms) to fp8, which breaks. Require --fp8_scaled with --fp8_base.
@@ -533,7 +549,59 @@ class Krea2NetworkTrainer(NetworkTrainer):
         # flow matching target (velocity): noise - data
         latents = latents.to(device=device, dtype=network_dtype)
         target = noise - latents
-        return DiTOutput(pred=model_pred, target=target)
+
+        extra = {}
+        if self.masked_loss_enabled:
+            loss_mask = batch.get("loss_mask")
+            if loss_mask is None:
+                raise ValueError(
+                    "MUSUBI_KREA2_MASKED_LOSS=1 but the latent cache has no 'loss_mask' entry. "
+                    "Re-run krea2_cache_latents.py after placing OneTrainer-style mask sidecars next to the images "
+                    f"(suffix from {MASK_SUFFIX_ENV}, default '-masklabel.png')."
+                )
+            extra["loss_mask"] = loss_mask
+
+        return DiTOutput(pred=model_pred, target=target, extra=extra)
+
+    def compute_loss(
+        self,
+        args: argparse.Namespace,
+        output: DiTOutput,
+        timesteps: torch.Tensor,
+        noise_scheduler,
+        dit_dtype: torch.dtype,
+        network_dtype: torch.dtype,
+        global_step: int,
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        if not self.masked_loss_enabled:
+            return super().compute_loss(args, output, timesteps, noise_scheduler, dit_dtype, network_dtype, global_step)
+
+        weighting = compute_loss_weighting_for_sd3(args.weighting_scheme, noise_scheduler, timesteps, timesteps.device, dit_dtype)
+        loss = F.mse_loss(output.pred.to(network_dtype), output.target, reduction="none")
+        if weighting is not None:
+            loss = loss * weighting
+
+        mask: torch.Tensor = output.extra.get("loss_mask")
+        if mask is None:
+            raise ValueError("masked loss is enabled but the DiTOutput carries no 'loss_mask'")
+
+        batch_size, _, _, latent_h, latent_w = loss.shape
+        if tuple(mask.shape) != (batch_size, latent_h, latent_w):
+            raise ValueError(f"loss_mask shape {tuple(mask.shape)} does not match expected latent layout {(batch_size, latent_h, latent_w)}")
+
+        mask = mask.to(device=loss.device, dtype=loss.dtype).clamp(0.0, 1.0)
+        mask = mask[:, None, None, :, :]  # (B, 1, 1, H, W) -> broadcast over channels and frame
+        masked_loss = loss * mask
+
+        if not self.masked_loss_normalize:
+            return masked_loss.mean(), {}
+
+        # Per-image mean over the supervised area. Caching rejects all-zero masks, so the
+        # denominator is nonzero for every image and needs no training-time guard.
+        reduced_dims = (1, 2, 3, 4)
+        mask_sum = mask.expand_as(loss).sum(dim=reduced_dims)
+        per_image_loss = masked_loss.sum(dim=reduced_dims) / mask_sum
+        return per_image_loss.mean(), {}
 
     # endregion model specific
 

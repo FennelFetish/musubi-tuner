@@ -5,7 +5,7 @@ import glob
 from importlib.util import find_spec
 import math
 import os
-from typing import Optional, Union, TYPE_CHECKING
+from typing import Iterable, Optional, Union, TYPE_CHECKING
 
 import numpy as np
 from PIL import Image
@@ -58,7 +58,7 @@ VIDEO_EXTENSIONS = [
 ]  # some of them are not tested
 
 
-def glob_images(directory, base="*", caption_extension=None):
+def glob_images(directory, base="*", caption_extension=None, excluded_suffixes: Optional[Iterable[str]] = None):
     img_paths = []
     for ext in IMAGE_EXTENSIONS:
         if base == "*":
@@ -66,6 +66,12 @@ def glob_images(directory, base="*", caption_extension=None):
         else:
             img_paths.extend(glob.glob(glob.escape(os.path.join(directory, base + ext))))
     img_paths = list(set(img_paths))  # remove duplicates
+
+    # Exclude sidecar files by filename suffix, independently of whether their source image
+    # exists (an orphan mask must not become a training sample either).
+    if excluded_suffixes:
+        excluded_suffixes = tuple(excluded_suffixes)
+        img_paths = [path for path in img_paths if not any(os.path.basename(path).endswith(suffix) for suffix in excluded_suffixes)]
 
     # check for caption files and only keep images with captions
     if caption_extension is not None:

@@ -35,6 +35,7 @@ from musubi_tuner.dataset.architectures import (  # explicit imports for local u
     ARCHITECTURE_HUNYUAN_VIDEO,
     ARCHITECTURE_HUNYUAN_VIDEO_1_5,
     ARCHITECTURE_KANDINSKY5,
+    ARCHITECTURE_KREA2,
     ARCHITECTURE_MINIMAX_H3,
     ARCHITECTURE_QWEN_IMAGE_EDIT,
     ARCHITECTURE_WAN,
@@ -43,6 +44,7 @@ from musubi_tuner.dataset.architectures import (  # explicit imports for local u
 from musubi_tuner.dataset.audio_utils import AudioSpec, audio_window_start, slice_audio_window
 from musubi_tuner.dataset.media_utils import *  # noqa: F401,F403
 from musubi_tuner.dataset.media_utils import resize_image_to_bucket  # explicit import for local use
+from musubi_tuner.krea2.krea2_mask import get_mask_file_suffix
 
 # errors a media file can raise while it is decoded and validated: our own timeline/format
 # checks, decoder failures, unreadable files; --skip_broken drops the item on these
@@ -408,8 +410,14 @@ class ImageDataset(BaseDataset):
             control_count_per_image = None  # can be multiple control/reference images
 
         if image_directory is not None:
+            excluded_image_suffixes = (get_mask_file_suffix(),) if self.architecture == ARCHITECTURE_KREA2 else ()
             self.datasource = ImageDirectoryDatasource(
-                image_directory, caption_extension, control_directory, control_count_per_image, multiple_target
+                image_directory,
+                caption_extension,
+                control_directory,
+                control_count_per_image,
+                multiple_target,
+                excluded_image_suffixes=excluded_image_suffixes,
             )
         elif image_jsonl_file is not None:
             self.datasource = ImageJsonlDatasource(image_jsonl_file, control_count_per_image, multiple_target)
